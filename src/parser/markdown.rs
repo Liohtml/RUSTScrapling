@@ -403,11 +403,16 @@ impl Renderer {
                     .attr("alt")
                     .map(|a| escape_markdown(&strip_invisible(a)))
                     .unwrap_or_default();
-                if let Some(src) = el.attr("src") {
-                    let src = escape_url(src);
-                    if !src.is_empty() {
-                        self.push_raw(&format!("![{alt}]({src})"));
-                    }
+                if let Some(src) = el
+                    .attr("src")
+                    .map(strip_invisible)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    self.push_raw(&format!("![{alt}]({})", escape_url(&src)));
+                } else {
+                    // Lazy-loaded images can have only a data-src. Keep the
+                    // accessible label without inventing a URL.
+                    self.push_inline(&alt);
                 }
             }
             "ul" | "ol" => {
@@ -421,23 +426,54 @@ impl Renderer {
                     None
                 };
                 let mut items: Vec<String> = Vec::new();
+                let mut extra = self.sub();
+                extra.depth += 1;
+                let mut indent = 0;
                 for child in node.children() {
                     let is_li = matches!(
                         child.value(),
                         Node::Element(e) if e.name().eq_ignore_ascii_case("li")
                     );
                     if is_li {
+                        if matches!(child.value(), Node::Element(e) if is_hidden(e)) {
+                            continue;
+                        }
+                        self.flush_list_extras(&mut items, &mut extra);
                         let marker = match counter.as_mut() {
                             Some(n) => {
                                 let m = format!("{n}. ");
-                                *n += 1;
+                                *n = n.saturating_add(1);
                                 m
                             }
                             None => "- ".to_string(),
                         };
+                        indent = marker.len();
                         items.push(self.render_list_item(child, &marker));
+                    } else {
+                        // Attach a stray nested list to its preceding item.
+                        // Other adjacent inline children share a single paragraph.
+                        if matches!(child.value(), Node::Element(e) if matches!(e.name(), "ul" | "ol"))
+                            && extra.inline.trim().is_empty()
+                            && extra.blocks.is_empty()
+                        {
+                            if let Some(previous) = items.last_mut() {
+                                let mut nested = self.sub();
+                                nested.depth += 1;
+                                nested.render_node(child);
+                                for line in nested.finish().lines() {
+                                    previous.push('\n');
+                                    if !line.is_empty() {
+                                        previous.push_str(&" ".repeat(indent));
+                                        previous.push_str(line);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        extra.render_node(child);
                     }
                 }
+                self.flush_list_extras(&mut items, &mut extra);
                 if !items.is_empty() {
                     self.push_block(&items.join("\n"));
                 }
@@ -458,6 +494,19 @@ impl Renderer {
             // Transparent inline containers and anything unknown: recurse.
             _ => self.render_children(node),
         }
+    }
+
+    fn flush_list_extras(&mut self, items: &mut Vec<String>, extra: &mut Renderer) {
+        extra.flush_block();
+        if extra.blocks.is_empty() {
+            return;
+        }
+        if !items.is_empty() {
+            self.push_block(&items.join("\n"));
+            items.clear();
+        }
+        self.push_block(&extra.blocks.join("\n\n"));
+        extra.blocks.clear();
     }
 
     fn render_wrapped(&mut self, node: NodeRef<'_, Node>, marker: &str) {
@@ -577,6 +626,39 @@ mod tests {
     fn inline_markers_keep_surrounding_spacing() {
         assert_eq!(md("<p>a<b>b</b>c</p>"), "a**b**c\n");
         assert_eq!(md("<p>a <b>b </b>c</p>"), "a **b** c\n");
+    }
+
+    #[test]
+    fn image_without_source_retains_escaped_alt() {
+        assert_eq!(md(r#"<img src=" &#8203; " alt="Chart">"#), "Chart\n");
+        assert_eq!(
+            md(r#"<p>See <img data-src="x" alt="a*b"> here.</p>"#),
+            "See a\\*b here.\n"
+        );
+        assert_eq!(
+            md(r#"<img src=" " alt="Chart 17"><img hidden alt="secret">"#),
+            "Chart 17\n"
+        );
+    }
+
+    #[test]
+    fn mixed_list_keeps_notes_between_numbered_items() {
+        assert_eq!(
+            md("<ul>Note: <strong>closed</strong> Sundays<li>Item</li></ul>"),
+            "Note: **closed** Sundays\n\n- Item\n"
+        );
+        assert_eq!(
+            md("<ol><li>a</li><ol><li>x</li></ol><li>b</li></ol>"),
+            "1. a\n   1. x\n2. b\n"
+        );
+        let out = md("<ol start=3><li>First</li><p>Except on Sundays</p><li>Next</li></ol>");
+        assert_eq!(out, "3. First\n\nExcept on Sundays\n\n4. Next\n");
+        let out = md("<ul>Text<li hidden>secret</li><table><tr><td>42</td></tr></table></ul>");
+        assert!(out.contains("Text") && out.contains("42") && !out.contains("secret"));
+        assert_eq!(
+            md("<ol><li hidden>skip</li><li>Visible</li></ol>"),
+            "1. Visible\n"
+        );
     }
 
     #[test]
