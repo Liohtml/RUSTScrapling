@@ -26,22 +26,45 @@ use scraper::Node;
 /// Tags whose entire subtree is never rendered.
 const NOISE_TAGS: &[&str] = &["script", "style", "noscript", "svg", "template", "head"];
 
-/// `style` attribute fragments that mark an element as visually hidden.
-/// Matched as plain substrings with both `:` spacings, like upstream.
-const HIDDEN_STYLE_FRAGMENTS: &[&str] = &[
-    "display:none",
-    "display: none",
-    "visibility:hidden",
-    "visibility: hidden",
-    "opacity:0",
-    "opacity: 0",
-    "font-size:0",
-    "font-size: 0",
-    "height:0",
-    "height: 0",
-    "width:0",
-    "width: 0",
-];
+/// Match complete CSS declarations so e.g. line-height:0.9 and opacity:0.95
+/// do not discard visible text. A string, comment or URL may contain ';'.
+fn hidden_style(style: &str) -> bool {
+    use cssparser::{parse_important, Delimiter, ParseError, Parser, ParserInput, Token};
+    let mut input = ParserInput::new(style);
+    let mut css = Parser::new(&mut input);
+    while !css.is_exhausted() {
+        let result = css.parse_until_after(
+            Delimiter::Semicolon,
+            |declaration| -> Result<bool, ParseError<'_, ()>> {
+                let property = declaration.expect_ident_cloned()?;
+                declaration.expect_colon()?;
+                let hidden = match property.to_ascii_lowercase().as_str() {
+                    "display" => declaration.expect_ident_matching("none").is_ok(),
+                    "visibility" => declaration.expect_ident_matching("hidden").is_ok(),
+                    "opacity" | "font-size" | "height" | "width" | "max-height" | "max-width" => {
+                        match declaration.next()? {
+                            Token::Number { value, .. } | Token::Dimension { value, .. } => {
+                                // Extreme zero exponents may tokenize as 0 × infinity.
+                                *value == 0.0 || value.is_nan()
+                            }
+                            Token::Percentage { unit_value, .. } => {
+                                *unit_value == 0.0 || unit_value.is_nan()
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                let _ = declaration.try_parse(parse_important);
+                Ok(hidden && declaration.is_exhausted())
+            },
+        );
+        if matches!(result, Ok(true)) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Convert this node's subtree to sanitized Markdown. See the
 /// [module docs](self) for what is stripped and the output conventions.
@@ -104,10 +127,7 @@ fn is_hidden(el: &Element) -> bool {
     {
         return true;
     }
-    el.attr("style").is_some_and(|style| {
-        let style = style.to_ascii_lowercase();
-        HIDDEN_STYLE_FRAGMENTS.iter().any(|f| style.contains(f))
-    })
+    el.attr("style").is_some_and(hidden_style)
 }
 
 /// All text in `node`'s subtree, concatenated raw (for `<pre>`/`<code>`).
@@ -604,6 +624,52 @@ mod tests {
     fn tables_become_pipe_tables() {
         let out = md("<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2|3</td></tr></table>");
         assert_eq!(out, "| A | B |\n| --- | --- |\n| 1 | 2\\|3 |\n");
+    }
+
+    #[test]
+    fn visible_fractions_and_unrelated_properties_survive() {
+        for style in [
+            "opacity:0.95",
+            "display:no/**/ne",
+            "min-height:0",
+            "background:url(a;display:none;b)",
+            "line-height:0.9",
+            "font-size:0.8rem",
+            "width:0.1%",
+            "border-width:0",
+            "--width:0",
+            "content:';display:none;'",
+            "background:url('img;height:0;')",
+            "/* opacity:0 */color:red",
+        ] {
+            assert_eq!(
+                md(&format!(r#"<p style="{style}">Read me</p>"#)),
+                "Read me\n",
+                "{style}"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_hidden_declarations_are_respected() {
+        for style in [
+            " DISPLAY : none !important",
+            "visibility:/**/hidden",
+            "opacity:0.00",
+            "opacity:0e999",
+            "width:0e999%",
+            "height: 0px",
+            "max-width: 0%",
+            "color:blue; font-size: 0 ! important",
+            "content:'a;b'; opacity: 0;",
+            "bad declaration;visibility: hidden",
+        ] {
+            assert_eq!(
+                md(&format!(r#"<p style="{style}">Skip me</p><p>Keep me</p>"#)),
+                "Keep me\n",
+                "{style}"
+            );
+        }
     }
 
     #[test]
